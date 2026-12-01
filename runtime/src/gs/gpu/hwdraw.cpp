@@ -509,7 +509,7 @@ struct Vtx {
 static_assert(sizeof(Vtx) == 32);
 
 // Per-vertex native-pixel bounds for SCALE > 1 edge clamping (slot 1, only allocated/bound when SCALE > 1).
-// x: ax (14b) | bx_last (14b) | mode (2b: 0 none, 1 2D-rect triangle, 2 sprite).
+// x: ax (14b) | bx_last (14b) | mode (2b: 0 none, 1 2D-rect triangle, 2 sprite, 3 a strip of a 2D-rect triangle taken at the pixel centre).
 // y: ay (14b) | by_last (14b) | snap_x | snap_y | rt_copy | sharp_sprite.
 // Bounds are biased by 8192; x bit 30 carries the per-shape upscaled-source flag.
 struct VBounds {
@@ -1379,8 +1379,150 @@ inline VBounds rect_tri_bounds(const std::uint32_t *r, const std::uint32_t *s) {
     const float ry0 = std::min({y0, y1, y2}), ry1 = std::max({y0, y1, y2});
     const int ax = static_cast<int>(std::ceil(rx0)), bx = static_cast<int>(std::ceil(rx1));
     const int ay = static_cast<int>(std::ceil(ry0)), by = static_cast<int>(std::ceil(ry1));
-    if (ax >= bx || ay >= by) return {};
+    // A half that covers no pixel centre keeps its bounds too: every sample it reaches lies left of or above `ax` / `ay`, and the shader drops it.
     return pack_bounds(ax, std::max(ax, bx - 1), ay, std::max(ay, by - 1), 1u);
+}
+
+// A half of an upright rectangle whose straight edges are not on whole pixels: a 2D piece the game, or a module of the port, moved or
+// squeezed (a wide-picture module narrows all of them). The painter (gs.wgsl, shade_at, case 0) gives such a half a sample only when the
+// console pixel's centre lies in the whole rectangle [rx0, rx1) x [ry0, ry1), so in samples the straight edges move to the pixel edges
+// ceil(rx0), ceil(rx1), ceil(ry0), ceil(ry1). Inside the rectangle the slanted edge decides at the sample; in the samples of the last column
+// and row that lie past the rectangle's right or bottom edge it decides at the pixel centre, and colour, texture coordinates and depth are
+// taken there too. The card draws the triangle itself, the shader drops the samples of pixels left of `ax` or above `ay` (mode 1), and the
+// samples past the right and the bottom edge are thin quads (mode 3: everything at the pixel centre). Their rows and columns are those
+// whose pixel centre the slanted edge lets in, by the painter's test, with the edge's inclusive bit: two halves of one rectangle share the
+// slanted edge, so each such pixel goes to exactly one of them.
+struct FracStrips {
+    static constexpr int kMax = 32;
+    int n = 0;
+    float x0[kMax], y0[kMax], x1[kMax], y1[kMax];  // native coordinates, [x0, x1) x [y0, y1)
+    std::uint32_t col[kMax], fog[kMax];  // the colour and fog of each quad, the painter's at its pixel centre
+};
+
+bool has_fractional_corner(const std::uint32_t *r) {
+    for (int i = 4; i < 10; ++i)
+        if (f(r[i]) != std::floor(f(r[i]))) return true;
+    return false;
+}
+
+// False when the card cannot draw the half as the painter does. A quad has one colour and one fog at its corners: a half whose three
+// corners agree has one quad for each strip, a shaded one a quad for each run of pixels of a strip with the same colour and fog, as the
+// painter takes them at each pixel's centre, as long as they are no more than FracStrips::kMax.
+bool frac_rect_strips(const std::uint32_t *r, const std::uint32_t *s, FracStrips &out) {
+    out.n = 0;
+    const float xf[3] = {f(r[4]), f(r[6]), f(r[8])}, yf[3] = {f(r[5]), f(r[7]), f(r[9])};
+    const double x[3] = {xf[0], xf[1], xf[2]}, y[3] = {yf[0], yf[1], yf[2]};
+    const double rx0 = std::min({x[0], x[1], x[2]}), rx1 = std::max({x[0], x[1], x[2]});
+    const double ry0 = std::min({y[0], y[1], y[2]}), ry1 = std::max({y[0], y[1], y[2]});
+    const int ax = static_cast<int>(std::ceil(rx0)), bx = static_cast<int>(std::ceil(rx1));
+    const int ay = static_cast<int>(std::ceil(ry0)), by = static_cast<int>(std::ceil(ry1));
+    if (ax >= bx || ay >= by) return true;  // no pixel centre in the rectangle: the shader drops every sample
+    const bool right = rx1 != static_cast<double>(bx), bottom = ry1 != static_cast<double>(by);
+    if (!right && !bottom) return true;
+    const bool fge = (s[0] & 4u) != 0u;
+    const bool shaded = r[12] != r[13] || r[12] != r[14] || (fge && (((r[11] ^ (r[11] >> 8)) & 0xFFu) != 0u || ((r[11] ^ (r[11] >> 16)) & 0xFFu) != 0u));
+    int k = -1;  // the slanted edge, k = the corner opposite it (the painter's edge k, inclusive bit 1 << k)
+    for (int i = 0; i < 3; ++i) {
+        const int a = (i + 1) % 3, b = (i + 2) % 3;
+        if (x[a] != x[b] && y[a] != y[b]) k = i;
+    }
+    if (k < 0) return false;
+    const int a = (k + 1) % 3, b = (k + 2) % 3;
+    const double area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+    const double sg = area > 0.0 ? 1.0 : -1.0;
+    const bool incl = ((r[27] >> k) & 1u) != 0u;
+    // the edge function at a pixel centre, exact in doubles (coordinates on the 1/16 grid)
+    const auto in = [&](double px, double py) {
+        const double w = ((x[a] - px) * (y[b] - py) - (x[b] - px) * (y[a] - py)) * sg;
+        return w > 0.0 || (w == 0.0 && incl);
+    };
+    // the centres of one column or row that a straight edge lets in are one run that holds an end of the range
+    const auto run = [](int lo, int hi, const auto &at, int &first, int &last) {
+        const bool pl = at(lo), ph = at(hi);
+        if (pl && ph) {
+            first = lo, last = hi;
+            return true;
+        }
+        if (!pl && !ph) return false;
+        int i = lo, j = hi;  // at(i) == pl, at(j) == ph
+        while (j - i > 1) {
+            const int m = i + (j - i) / 2;
+            (at(m) == pl ? i : j) = m;
+        }
+        if (pl) first = lo, last = i;
+        else first = j, last = hi;
+        return true;
+    };
+    // colour and fog at a pixel centre as the painter works them out (gs.wgsl: weights in floats, bary4 and bary1, truncated)
+    const float inv = f(r[10]);
+    const auto paint = [&](int px, int py, std::uint32_t &c, std::uint32_t &fg) {
+        const float qx = static_cast<float>(px), qy = static_cast<float>(py);
+        const float w0 = ((xf[1] - qx) * (yf[2] - qy) - (xf[2] - qx) * (yf[1] - qy)) * inv;
+        const float w1 = ((xf[2] - qx) * (yf[0] - qy) - (xf[0] - qx) * (yf[2] - qy)) * inv;
+        const float w2 = 1.0f - w0 - w1;
+        const auto at = [&](std::uint32_t va, std::uint32_t vb, std::uint32_t vc) {
+            const float fa = static_cast<float>(va), v = fa + (static_cast<float>(vb) - fa) * w1 + (static_cast<float>(vc) - fa) * w2;
+            return static_cast<std::uint32_t>(std::clamp(static_cast<int>(v), 0, 255));
+        };
+        c = 0;
+        for (int ch = 0; ch < 32; ch += 8) c |= at((r[12] >> ch) & 0xFFu, (r[13] >> ch) & 0xFFu, (r[14] >> ch) & 0xFFu) << ch;
+        fg = at(r[11] & 0xFFu, (r[11] >> 8) & 0xFFu, (r[11] >> 16) & 0xFFu);
+    };
+    // a quad, or the pixel of a shaded half's strip at (px, py), which joins the quad before it in the same strip when colour and fog agree
+    int strip_first = 0;
+    const auto add = [&](double qx0, double qy0, double qx1, double qy1, int px, int py) {
+        std::uint32_t c = r[12], fg = r[11] & 0xFFu;
+        if (shaded) paint(px, py, c, fg);
+        if (out.n > strip_first && out.col[out.n - 1] == c && out.fog[out.n - 1] == fg) {
+            out.x1[out.n - 1] = static_cast<float>(qx1), out.y1[out.n - 1] = static_cast<float>(qy1);
+            return true;
+        }
+        if (out.n == FracStrips::kMax) return false;
+        out.x0[out.n] = static_cast<float>(qx0), out.y0[out.n] = static_cast<float>(qy0);
+        out.x1[out.n] = static_cast<float>(qx1), out.y1[out.n] = static_cast<float>(qy1);
+        out.col[out.n] = c, out.fog[out.n] = fg;
+        ++out.n;
+        return true;
+    };
+    int first = 0, last = 0;
+    if (right && run(ay, by - 1, [&](int row) { return in(bx - 1, row); }, first, last)) {
+        if (!shaded) add(rx1, first, bx, last + 1, 0, 0);
+        else
+            for (int row = first; row <= last; ++row)
+                if (!add(rx1, row, bx, row + 1, bx - 1, row)) return false;
+    }
+    strip_first = out.n;
+    if (bottom && run(ax, bx - 1, [&](int col) { return in(col, by - 1); }, first, last)) {
+        if (!shaded) add(first, ry1, std::min<double>(last + 1, rx1), by, 0, 0);
+        else
+            for (int col = first; col <= last; ++col)
+                if (!add(col, ry1, std::min<double>(col + 1, rx1), by, col, by - 1)) return false;
+    }
+    return true;
+}
+
+// The texture coordinates of a triangle at (px, py) on its plane (the painter interpolates s, t and q linearly in the picture).
+void tri_stq_at(const std::uint32_t *r, double px, double py, float &s, float &t, float &q) {
+    const double x0 = f(r[4]), y0 = f(r[5]), x1 = f(r[6]), y1 = f(r[7]), x2 = f(r[8]), y2 = f(r[9]);
+    const double inv = 1.0 / ((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0));
+    const double w0 = ((x1 - px) * (y2 - py) - (x2 - px) * (y1 - py)) * inv;
+    const double w1 = ((x2 - px) * (y0 - py) - (x0 - px) * (y2 - py)) * inv;
+    const double w2 = 1.0 - w0 - w1;
+    s = static_cast<float>(w0 * f(r[15]) + w1 * f(r[18]) + w2 * f(r[21]));
+    t = static_cast<float>(w0 * f(r[16]) + w1 * f(r[19]) + w2 * f(r[22]));
+    q = static_cast<float>(w0 * f(r[17]) + w1 * f(r[20]) + w2 * f(r[23]));
+}
+
+// The six corners of strip `i` (two triangles), handed to put(x, y, s, t, q).
+template <class Put>
+void frac_strip_corners(const std::uint32_t *r, const FracStrips &st, int i, const Put &put) {
+    const float xs[6] = {st.x0[i], st.x1[i], st.x0[i], st.x1[i], st.x1[i], st.x0[i]};
+    const float ys[6] = {st.y0[i], st.y0[i], st.y1[i], st.y0[i], st.y1[i], st.y1[i]};
+    for (int k = 0; k < 6; ++k) {
+        float s, t, q;
+        tri_stq_at(r, xs[k], ys[k], s, t, q);
+        put(xs[k], ys[k], s, t, q);
+    }
 }
 
 // For SCALE > 1, compute a sprite's covered native-pixel quad [ax, bx) x [ay, by), its corner UVs, per-sprite
@@ -1437,9 +1579,11 @@ bool sprite_scaled(const std::uint32_t *r, const std::uint32_t *s, std::uint32_t
 
 const char *scaled_shape_reason(const std::uint32_t *r, const std::uint32_t *s, std::uint32_t sc, bool direct_read) {
     if ((r[1] & 3u) == 0) {
-        if (rect_tri(r, s)) {
-            for (int i = 4; i < 10; ++i)
-                if (f(r[i]) != std::floor(f(r[i]))) return "scaled 2D triangle with fractional edges";
+        if (rect_tri(r, s) && has_fractional_corner(r)) {
+            // the card covers such a half as the painter does only with the edge clamp (mode 1 bounds) and when it reads its own texels
+            if (!g_edge_clamp || (r[1] & kUpscaledSource)) return "scaled 2D triangle with fractional edges";
+            FracStrips st;
+            if (!frac_rect_strips(r, s, st)) return "scaled 2D triangle with fractional edges, shaded, over many pixels";
         }
     } else if ((s[0] & (2u | 16384u)) == (2u | 16384u)) {
         SpriteScaled sp;
@@ -1943,6 +2087,16 @@ void make_plan(const Context &ctx, std::vector<Sub> &subs) {
                     const double dz = k == 0 ? 0.0 : f(r[24 + k]);
                     corner(P.vertices, f(r[4 + 2 * k]), f(r[5 + 2 * k]), static_cast<double>(r[24]) + dz, r[12 + k], f(r[15 + 3 * k]), f(r[16 + 3 * k]), f(r[17 + 3 * k]), static_cast<float>((r[11] >> (8 * k)) & 0xFFu), si, zmax);
                     if (ctx.scale > 1u) P.vbounds.push_back(vb);
+                }
+                FracStrips st;
+                if (ctx.scale > 1u && (vb.x >> 28u) == 1u && has_fractional_corner(r) && frac_rect_strips(r, s, st) && st.n) {
+                    VBounds sb = vb;
+                    sb.x |= 3u << 28;  // mode 3
+                    for (int i = 0; i < st.n; ++i)
+                        frac_strip_corners(r, st, i, [&](float x, float y, float sv, float tv, float qv) {
+                            corner(P.vertices, x, y, static_cast<double>(r[24]), st.col[i], sv, tv, qv, static_cast<float>(st.fog[i]), si, zmax);
+                            P.vbounds.push_back(sb);
+                        });
                 }
             } else {
                 float x0 = f(r[4]), y0 = f(r[5]), x1 = x0 + f(r[6]), y1 = y0 + f(r[7]);
@@ -4481,9 +4635,21 @@ bool batch(const LiveBatch &b) {
             LV.vbounds.resize(need);
         }
     }
-    Vtx *const vstart = LV.vertices.data();
+    Vtx *vstart = LV.vertices.data();
     Vtx *vp = vstart + vbase;
     VBounds *bp = sc > 1u ? LV.vbounds.data() + vbase : nullptr;
+    // room for `extra` more vertices of shape i beyond the six it was given, the later shapes keeping theirs (the strips of a 2D half, frac_rect_strips)
+    const auto room = [&](std::uint32_t i, std::size_t extra) {
+        const std::size_t at = static_cast<std::size_t>(vp - vstart);
+        const std::size_t need = at + 6 + extra + static_cast<std::size_t>(b.prim_count - i - 1) * 6;
+        if (need <= LV.vertices.size()) return;
+        LV.vertices.resize(std::max(need, LV.vertices.size() + LV.vertices.size() / 4));
+        vstart = LV.vertices.data(), vp = vstart + at;
+        if (bp) {
+            LV.vbounds.resize(LV.vertices.size());
+            bp = LV.vbounds.data() + at;
+        }
+    };
     struct Box {  // the scissor of a setup, cut to the picture
         std::uint32_t v[4];
         bool ok;
@@ -4553,7 +4719,7 @@ bool batch(const LiveBatch &b) {
           }
         }
         const std::uint32_t si = (base + r[0]) & 0xFFFFFFu;
-        const std::uint32_t n = kind == 0 ? 3u : 6u;
+        std::uint32_t n = kind == 0 ? 3u : 6u;
         const double zmax = std::min(b.setups[static_cast<std::size_t>(r[0]) * kSetupWords + 23], 0xFFFFFFu);  // the depth format's largest value (corner)
         if (kind == 0) {
             const double z0 = static_cast<double>(r[24]);
@@ -4563,10 +4729,26 @@ bool batch(const LiveBatch &b) {
             vp[2] = {f(r[8]), f(r[9]), static_cast<float>(std::clamp(z0 + f(r[26]), 0.0, zmax) * (1.0 / 16777216.0)), f(r[21]), f(r[22]), f(r[23]), r[14], si | ((fog3 & 0xFF0000u) << 8)};
             vp += 3;
             if (bp) {
-                VBounds vb = rect_tri_bounds(r, b.setups + static_cast<std::size_t>(r[0]) * kSetupWords);
+                const std::uint32_t *sw = b.setups + static_cast<std::size_t>(r[0]) * kSetupWords;
+                VBounds vb = rect_tri_bounds(r, sw);
                 if (r[1] & kUpscaledSource) vb.x |= kBoundsUpscaled;
                 bp[0] = bp[1] = bp[2] = vb;
                 bp += 3;
+                FracStrips st;
+                if ((vb.x >> 28u) == 1u && has_fractional_corner(r) && frac_rect_strips(r, sw, st) && st.n) {
+                    room(i, static_cast<std::size_t>(st.n) * 6);
+                    VBounds sb = vb;
+                    sb.x |= 3u << 28;  // mode 3
+                    const float vz = vp[-3].z;
+                    for (int k = 0; k < st.n; ++k) {
+                        const std::uint32_t col = st.col[k], sf = si | (st.fog[k] << 24);
+                        frac_strip_corners(r, st, k, [&](float x, float y, float sv, float tv, float qv) {
+                            *vp++ = {x, y, vz, sv, tv, qv, col, sf};
+                            *bp++ = sb;
+                        });
+                    }
+                    n = 3u + static_cast<std::uint32_t>(st.n) * 6u;
+                }
             }
         } else {
             float x0 = f(r[4]), y0 = f(r[5]), x1 = x0 + f(r[6]), y1 = y0 + f(r[7]);

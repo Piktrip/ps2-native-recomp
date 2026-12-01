@@ -375,9 +375,19 @@ fn shade(in: VOut, bounds: vec2<u32>) -> Shaded {
         let mode = (bounds.x >> 28u) & 3u;
         var dx_sub = select(0.0, -f32(sub_x), (sp_flags & 1u) != 0u);
         var dy_sub = select(0.0, -f32(sub_y), (sp_flags & 2u) != 0u);
-        if (mode == 1u && EDGE_CLAMP) {
+        if (mode == 3u) {
+            // the samples of a 2D half's last column or row past its right or bottom edge (hwdraw.cpp, frac_rect_strips): the painter
+            // takes them at the pixel centre, which the slanted edge let in. Their quad has one colour and one fog.
+            dx_sub = -f32(sub_x);
+            dy_sub = -f32(sub_y);
+        } else if (mode == 1u && EDGE_CLAMP) {
             let bx_last = i32((bounds.x >> 14u) & 0x3FFFu) - 8192;
             let by_last = i32((bounds.y >> 14u) & 0x3FFFu) - 8192;
+            // A half whose left or top edge is not on a whole pixel reaches samples of the pixels before it, whose centre lies outside the
+            // rectangle: the painter gives it none of those (gs.wgsl, shade_at). On whole pixels the triangle reaches none of them.
+            if (nat_x < i32(bounds.x & 0x3FFFu) - 8192 || nat_y < i32(bounds.y & 0x3FFFu) - 8192) {
+                discard;
+            }
             dx_sub = select(0.0, -f32(sub_x), nat_x >= bx_last);
             dy_sub = select(0.0, -f32(sub_y), nat_y >= by_last);
             if (dx_sub != 0.0 || dy_sub != 0.0) {
